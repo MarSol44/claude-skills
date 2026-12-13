@@ -313,6 +313,88 @@ def cmd_describe(args):
     print(json.dumps(result, indent=2, ensure_ascii=False))
 
 
+_YAMNET_SR = 16000
+_yamnet_cache = {}
+
+
+def load_yamnet():
+    import os
+    os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
+    import warnings
+    warnings.filterwarnings("ignore")
+    import logging
+    logging.getLogger("tensorflow").setLevel(logging.ERROR)
+
+    if "model" not in _yamnet_cache:
+        try:
+            import tensorflow as tf
+            import tensorflow_hub as hub
+        except ImportError:
+            sys.exit(
+                "tensorflow / tensorflow-hub are not installed. "
+                "Run: python -m pip install tensorflow tensorflow-hub"
+            )
+        tf.get_logger().setLevel("ERROR")
+        model = hub.load("https://tfhub.dev/google/yamnet/1")
+        class_map_path = model.class_map_path().numpy().decode("utf-8")
+        import csv
+        with open(class_map_path, encoding="utf-8") as f:
+            classes = [row[2] for row in csv.reader(f)][1:]
+        _yamnet_cache["model"] = model
+        _yamnet_cache["classes"] = classes
+    return _yamnet_cache["model"], _yamnet_cache["classes"]
+
+
+def cmd_classify(args):
+    require_ffmpeg()
+    import numpy as np
+
+    waveform = decode_mono_float(args.path, _YAMNET_SR)
+    if len(waveform) == 0:
+        sys.exit("Decoded 0 samples; file may be empty or corrupt.")
+
+    model, classes = load_yamnet()
+    scores, embeddings, spectrogram = model(waveform)
+    scores = scores.numpy()  # shape: (num_frames, 521), ~1 frame per 0.48s
+
+    mean_scores = scores.mean(axis=0)
+    top_idx = np.argsort(mean_scores)[::-1][: args.top]
+    top_labels = [{"label": classes[i], "score": round(float(mean_scores[i]), 3)} for i in top_idx]
+
+    # Per-frame top-1 label, run-length encoded into a compact timeline of sound events over time.
+    hop_sec = len(waveform) / _YAMNET_SR / max(1, len(scores))
+    frame_top1 = scores.argmax(axis=1)
+    timeline = []
+    if len(frame_top1):
+        run_label = frame_top1[0]
+        run_start = 0
+        for i in range(1, len(frame_top1) + 1):
+            if i == len(frame_top1) or frame_top1[i] != run_label:
+                timeline.append({
+                    "start_sec": round(run_start * hop_sec, 2),
+                    "end_sec": round(i * hop_sec, 2),
+                    "label": classes[run_label],
+                    "score": round(float(scores[run_start:i, run_label].mean()), 3),
+                })
+                if i < len(frame_top1):
+                    run_label = frame_top1[i]
+                    run_start = i
+
+    result = {
+        "path": args.path,
+        "duration_sec": round(len(waveform) / _YAMNET_SR, 2),
+        "model": "YAMNet (Google, AudioSet, 521 classes) via TF-Hub",
+        "top_labels": top_labels,
+        "notes": [
+            "Scores are classifier confidences in [0, 1], not certainties -- treat low scores (<0.3) "
+            "as 'maybe' rather than a confirmed identification.",
+        ],
+    }
+    if not args.no_timeline:
+        result["event_timeline"] = timeline
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+
+
 def cmd_play(args):
     require_ffmpeg()
     cmd = ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error"]
@@ -366,6 +448,12 @@ def main():
     p_describe = sub.add_parser("describe", help="Heuristic DSP descriptors for music/non-speech audio: tempo, brightness, dynamics")
     p_describe.add_argument("path")
     p_describe.set_defaults(func=cmd_describe)
+
+    p_classify = sub.add_parser("classify", help="Identify what the sound actually is (521 AudioSet classes via Google's YAMNet)")
+    p_classify.add_argument("path")
+    p_classify.add_argument("--top", type=int, default=5, help="Number of top labels to return")
+    p_classify.add_argument("--no-timeline", action="store_true", help="Omit the per-segment event timeline")
+    p_classify.set_defaults(func=cmd_classify)
 
     args = parser.parse_args()
     args.func(args)
