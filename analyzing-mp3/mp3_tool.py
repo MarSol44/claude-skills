@@ -395,6 +395,63 @@ def cmd_classify(args):
     print(json.dumps(result, indent=2, ensure_ascii=False))
 
 
+_ACCENT_MODEL_SOURCE = "Jzuluaga/accent-id-commonaccent_xlsr-en-english"
+_accent_classifier_cache = {}
+
+
+def cmd_accent(args):
+    """English-accent classification (16 English-speaking regions) via a SpeechBrain
+    wav2vec2-XLSR model fine-tuned on CommonAccent. English speech only -- this model
+    was trained to distinguish English accents, not to detect language or classify
+    accents of other languages."""
+    require_ffmpeg()
+    try:
+        from speechbrain.pretrained.interfaces import foreign_class
+        import torch
+    except ImportError:
+        sys.exit(
+            "torch / speechbrain are not installed. "
+            "Run: python -m pip install torch torchaudio speechbrain transformers"
+        )
+
+    if "classifier" not in _accent_classifier_cache:
+        _accent_classifier_cache["classifier"] = foreign_class(
+            source=_ACCENT_MODEL_SOURCE,
+            pymodule_file="custom_interface.py",
+            classname="CustomEncoderWav2vec2Classifier",
+        )
+    classifier = _accent_classifier_cache["classifier"]
+
+    # Decode via our own ffmpeg-based helper (not speechbrain/torchaudio's file loader --
+    # it mishandles absolute Windows paths) and feed the waveform tensor directly.
+    waveform = decode_mono_float(args.path, 16000)
+    if len(waveform) == 0:
+        sys.exit("Decoded 0 samples; file may be empty or corrupt.")
+    wavs = torch.from_numpy(waveform).unsqueeze(0)
+    wav_lens = torch.tensor([1.0])
+    out_prob, score, index, text_lab = classifier.classify_batch(wavs, wav_lens)
+
+    probs = out_prob.squeeze(0)
+    top_n = min(args.top, probs.shape[0])
+    top = torch.topk(probs, top_n)
+    top_labels = [
+        {"label": classifier.hparams.label_encoder.ind2lab[i], "score": round(float(p), 4)}
+        for i, p in zip(top.indices.tolist(), top.values.tolist())
+    ]
+
+    result = {
+        "path": args.path,
+        "model": "CommonAccent XLSR English accent classifier (16 English-speaking regions) via SpeechBrain",
+        "scope": "English speech only -- running this on non-English audio produces a meaningless label.",
+        "top_labels": top_labels,
+        "notes": [
+            "Scores are softmax confidences in [0, 1]; treat anything below ~0.5 as uncertain, "
+            "and a near-even spread across top labels as 'can't tell' rather than picking the top one as fact.",
+        ],
+    }
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+
+
 def cmd_play(args):
     require_ffmpeg()
     cmd = ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error"]
@@ -454,6 +511,11 @@ def main():
     p_classify.add_argument("--top", type=int, default=5, help="Number of top labels to return")
     p_classify.add_argument("--no-timeline", action="store_true", help="Omit the per-segment event timeline")
     p_classify.set_defaults(func=cmd_classify)
+
+    p_accent = sub.add_parser("accent", help="Classify an English speaker's accent (16 English-speaking regions)")
+    p_accent.add_argument("path")
+    p_accent.add_argument("--top", type=int, default=5, help="Number of top labels to return")
+    p_accent.set_defaults(func=cmd_accent)
 
     args = parser.parse_args()
     args.func(args)

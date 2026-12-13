@@ -1,6 +1,6 @@
 ---
 name: analyzing-mp3
-description: Play, analyze, transcribe, and identify sounds in MP3 (and other ffmpeg-readable) audio files — real signal analysis, real speech-to-text, and real sound classification (521 AudioSet categories), not placeholder output. Use when the user wants to listen to audio, inspect its format/codec, measure loudness/clipping/silence, know what was actually said in a voice clip, know what a sound actually is (animal, vehicle, alarm, music, environment, ...), or get tempo/brightness/dynamics descriptors for music.
+description: Play, analyze, transcribe, identify sounds, and classify English accents in MP3 (and other ffmpeg-readable) audio files — real signal analysis, real speech-to-text, real sound classification (521 AudioSet categories), and real accent classification (16 English-speaking regions), not placeholder output. Use when the user wants to listen to audio, inspect its format/codec, measure loudness/clipping/silence, know what was actually said in a voice clip, know what a sound actually is (animal, vehicle, alarm, music, environment, ...), identify an English speaker's regional accent, or get tempo/brightness/dynamics descriptors for music.
 ---
 
 # Analyzing / understanding MP3 audio files
@@ -13,7 +13,9 @@ file, never a canned/placeholder response.
 
 Requires on this machine (already installed): `ffmpeg`/`ffprobe` on PATH,
 `numpy`, `faster-whisper` (Whisper "small" model cached), `tensorflow` +
-`tensorflow-hub` (YAMNet downloads/caches from tfhub.dev on first `classify` run).
+`tensorflow-hub` (YAMNet downloads/caches from tfhub.dev on first `classify` run),
+`torch`/`torchaudio`/`speechbrain`/`transformers` (accent model caches from
+Hugging Face on first `accent` run).
 
 Invoke with the project's `python`:
 
@@ -49,6 +51,22 @@ python "<skill_dir>/mp3_tool.py" <command> <path> [options]
   math, labelled as such in the `method` field. Good alongside `classify` for
   music: `classify` says *what genre/instrument it sounds like*, `describe`
   gives the *measurements* behind a tempo/brightness claim.
+- `accent <path> [--top N]` — **real English accent classification** (16
+  English-speaking regions: us, england, australia, india, canada, bermuda,
+  scotland, african, ireland, newzealand, wales, malaysia, philippines,
+  singapore, hongkong, southatlantic) via a SpeechBrain wav2vec2-XLSR model
+  fine-tuned on CommonAccent. Verified against synthesized US English speech
+  (correctly returned `us`, score 1.0). **English speech only** — do not run
+  on non-English audio, the label will be meaningless. There is currently no
+  working Spanish (or other-language) accent model wired up here: the public
+  Spanish CommonAccent repo (`Jzuluaga/accent-id-commonaccent_xlsr-es-spanish`)
+  ships a `hyperparams.yaml` that doesn't match its own `model.ckpt` (missing
+  a 2-layer hidden block the checkpoint was trained with, confirmed against
+  the authors' training recipe on GitHub) — loading it "succeeds" but the
+  final classification layer silently gets random, untrained weights, so any
+  prediction from it would be meaningless. Don't attempt to load that model
+  or present its output as a real classification; say accent ID is
+  English-only for now if asked about Spanish.
 - `play <path> [--start SEC] [--duration SEC]` — actually plays the audio
   through the system's default output device via `ffplay` (no video window).
   Real playback for the human to listen to, not understanding by Claude.
@@ -65,6 +83,10 @@ python "<skill_dir>/mp3_tool.py" <command> <path> [options]
   asserting it as fact.
 - `describe` gives Claude real acoustic measurements, not semantic
   understanding (tempo/brightness numbers, not "this is reggae").
+- `accent` gives Claude a real trained classifier's judgment of an English
+  speaker's regional accent, with a confidence score. Same caveat as
+  `classify`: report label + score, hedge low-confidence results, and never
+  use it on non-English speech or claim Spanish/other-language accent support.
 - `play` is for the *user's* ears, not Claude's — it returns no information.
 - Claude never directly perceives raw audio here; everything is mediated by
   real measurement, a real trained classifier, or a real transcript. Don't
@@ -72,13 +94,16 @@ python "<skill_dir>/mp3_tool.py" <command> <path> [options]
 
 ## Usage notes
 
-- `play` blocks for its duration; `transcribe` and `classify` take a few
-  seconds to load their model (whisper / TensorFlow+YAMNet) plus inference
-  time. Use the Bash tool's `run_in_background` for long playback.
+- `play` blocks for its duration; `transcribe`, `classify`, and `accent` take
+  time to load their model (whisper / TensorFlow+YAMNet / torch+speechbrain)
+  plus inference -- `accent` in particular is ~20s even warm (cached), ~80s
+  cold on first run. Use the Bash tool's `run_in_background` for long playback
+  or when stacking several of these in one request.
 - Tell the user before starting playback so audio doesn't start unexpectedly.
 - Routing: "what's wrong with this audio" → `analyze`. "What did they say" →
   `transcribe`. "What is this sound / is that a dog barking" → `classify`.
-  "What does this music sound like (tempo/brightness)" → `describe`.
+  "What accent is this" (English only) → `accent`. "What does this music
+  sound like (tempo/brightness)" → `describe`.
 - All commands decode real sample data every run; an empty or corrupt file
   fails loudly (ffmpeg/ffprobe error, non-zero exit) rather than returning
   placeholder output.
