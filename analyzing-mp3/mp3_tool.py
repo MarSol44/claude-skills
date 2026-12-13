@@ -56,6 +56,15 @@ def decode_pcm(path, sample_rate, channels):
     return proc.stdout
 
 
+def decode_mono_float(path, sample_rate):
+    """Decode to mono float32 in [-1, 1] at the given sample rate, for feeding ML models directly
+    (bypasses any library's own av/ffmpeg-binding decoder, which may be version-mismatched)."""
+    import numpy as np
+    raw = decode_pcm(path, sample_rate, 1)
+    pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    return pcm
+
+
 def dbfs(value, full_scale=32768.0):
     """dBFS for a given linear amplitude, or None for silence (avoids -inf, which json.dumps
     would render as the non-standard token `-Infinity`)."""
@@ -170,6 +179,140 @@ def cmd_analyze(args):
         print(ascii_waveform(mono, width=args.waveform_width))
 
 
+def cmd_transcribe(args):
+    require_ffmpeg()
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError:
+        sys.exit("faster-whisper is not installed. Run: python -m pip install faster-whisper")
+
+    WHISPER_SR = 16000
+    audio = decode_mono_float(args.path, WHISPER_SR)
+    if len(audio) == 0:
+        sys.exit("Decoded 0 samples; file may be empty or corrupt.")
+
+    model = WhisperModel(args.model, device="cpu", compute_type="int8")
+    segments, info = model.transcribe(
+        audio,
+        language=args.language,
+        vad_filter=not args.no_vad,
+    )
+    segments = list(segments)
+
+    result = {
+        "path": args.path,
+        "model": args.model,
+        "detected_language": info.language,
+        "language_probability": round(info.language_probability, 3),
+        "duration_sec": round(len(audio) / WHISPER_SR, 2),
+        "segments": [
+            {"start": round(s.start, 2), "end": round(s.end, 2), "text": s.text.strip()}
+            for s in segments
+        ],
+    }
+    result["text"] = " ".join(s["text"] for s in result["segments"]).strip()
+
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    if not result["segments"]:
+        print("\n(No speech detected. If this is music or a sound effect, use the `describe` command instead.)", file=sys.stderr)
+
+
+def cmd_describe(args):
+    require_ffmpeg()
+    import numpy as np
+
+    fmt, stream = probe(args.path)
+    sample_rate = int(stream.get("sample_rate", 44100))
+    duration = float(fmt.get("duration", 0))
+
+    raw = decode_pcm(args.path, sample_rate, 1)
+    mono = np.frombuffer(raw, dtype=np.int16).astype(np.float64)
+    n = len(mono)
+    if n == 0:
+        sys.exit("Decoded 0 samples; file may be empty or corrupt.")
+
+    # --- Tempo (BPM) via autocorrelation of an onset-strength envelope ---
+    # Short-time energy envelope, then half-wave-rectified first difference as onset strength.
+    hop = max(1, sample_rate // 100)  # ~10ms frames
+    n_frames = n // hop
+    frames = mono[:n_frames * hop].reshape(n_frames, hop)
+    envelope = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1))
+    onset = np.diff(envelope)
+    onset[onset < 0] = 0
+
+    frame_rate = sample_rate / hop  # frames per second
+    min_bpm, max_bpm = 40, 220
+    min_lag = int(frame_rate * 60 / max_bpm)
+    max_lag = int(frame_rate * 60 / min_bpm)
+    tempo_bpm = None
+    tempo_confidence = None
+    if len(onset) > max_lag and onset.std() > 0:
+        onset_centered = onset - onset.mean()
+        autocorr = np.correlate(onset_centered, onset_centered, mode="full")[len(onset_centered) - 1:]
+        search = autocorr[min_lag:max_lag + 1]
+        if len(search) and search.max() > 0:
+            best_lag = min_lag + int(np.argmax(search))
+            confidence = float(search.max() / (autocorr[0] + 1e-9))
+            tempo_confidence = round(confidence, 3)
+            if confidence >= 0.25:  # below this, it's noise (e.g. speech cadence), not a real beat
+                tempo_bpm = round(60.0 * frame_rate / best_lag, 1)
+
+    # --- Spectral brightness: centroid & rolloff on the averaged magnitude spectrum ---
+    win_len = min(n, 1 << 15)
+    step = max(1, win_len // 2)
+    window = np.hanning(win_len)
+    mags = []
+    for start in range(0, max(1, n - win_len + 1), step):
+        seg = mono[start:start + win_len]
+        if len(seg) < win_len:
+            break
+        spec = np.abs(np.fft.rfft(seg * window))
+        mags.append(spec)
+    freqs = np.fft.rfftfreq(win_len, d=1.0 / sample_rate)
+    centroid_hz = rolloff85_hz = None
+    if mags:
+        avg_mag = np.mean(mags, axis=0)
+        total = avg_mag.sum()
+        if total > 0:
+            centroid_hz = round(float(np.sum(freqs * avg_mag) / total), 1)
+            cum = np.cumsum(avg_mag) / total
+            idx = int(np.searchsorted(cum, 0.85))
+            rolloff85_hz = round(float(freqs[min(idx, len(freqs) - 1)]), 1)
+
+    abs_mono = np.abs(mono)
+    peak = float(abs_mono.max())
+    rms = float(np.sqrt(np.mean(mono ** 2)))
+    crest_factor_db = round(dbfs(peak) - dbfs(rms), 1) if peak > 0 and rms > 0 else None
+
+    notes = []
+    if tempo_bpm:
+        notes.append(f"Estimated tempo ~{tempo_bpm} BPM (autocorrelation-based; confidence {tempo_confidence}).")
+    else:
+        notes.append("No clear rhythmic pulse detected (ambient/speech/atonal, or too short a clip).")
+    if centroid_hz:
+        brightness = "bright/treble-heavy" if centroid_hz > 3000 else "warm/bass-heavy" if centroid_hz < 800 else "balanced"
+        notes.append(f"Spectral centroid ~{centroid_hz} Hz -> sounds {brightness}.")
+    if crest_factor_db is not None:
+        dynamics = "wide dynamic range (punchy/uncompressed)" if crest_factor_db > 12 else "heavily compressed/limited" if crest_factor_db < 6 else "moderate dynamic range"
+        notes.append(f"Crest factor {crest_factor_db} dB -> {dynamics}.")
+
+    result = {
+        "path": args.path,
+        "duration_sec": round(duration, 3),
+        "tempo_bpm": tempo_bpm,
+        "tempo_confidence": tempo_confidence,
+        "spectral_centroid_hz": centroid_hz,
+        "spectral_rolloff_85pct_hz": rolloff85_hz,
+        "peak_dbfs": dbfs(peak),
+        "rms_dbfs": dbfs(rms),
+        "crest_factor_db": crest_factor_db,
+        "method": "Pure DSP/signal-processing heuristics (autocorrelation tempo, FFT spectral stats). "
+                  "Not a trained genre/mood/instrument classifier -- treat 'notes' as descriptive hints, not facts.",
+        "notes": notes,
+    }
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+
+
 def cmd_play(args):
     require_ffmpeg()
     cmd = ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error"]
@@ -185,6 +328,12 @@ def cmd_play(args):
 
 
 def main():
+    # On Windows, stdout otherwise defaults to the console's legacy codepage (e.g. cp1252), which
+    # silently mis-encodes non-ASCII text (accents, non-Latin scripts) instead of writing valid UTF-8.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+
     parser = argparse.ArgumentParser(description="Inspect, analyze, and play audio files (MP3, WAV, etc.)")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -206,6 +355,17 @@ def main():
     p_play.add_argument("--start", type=float, default=None, help="Start offset in seconds")
     p_play.add_argument("--duration", type=float, default=None, help="Limit playback to this many seconds")
     p_play.set_defaults(func=cmd_play)
+
+    p_transcribe = sub.add_parser("transcribe", help="Real speech-to-text via local faster-whisper (what was actually said)")
+    p_transcribe.add_argument("path")
+    p_transcribe.add_argument("--model", default="small", help="Whisper model size: tiny/base/small/medium/large-v3 (default: small)")
+    p_transcribe.add_argument("--language", default=None, help="Force a language code (e.g. 'es'); default auto-detects")
+    p_transcribe.add_argument("--no-vad", action="store_true", help="Disable voice-activity filtering")
+    p_transcribe.set_defaults(func=cmd_transcribe)
+
+    p_describe = sub.add_parser("describe", help="Heuristic DSP descriptors for music/non-speech audio: tempo, brightness, dynamics")
+    p_describe.add_argument("path")
+    p_describe.set_defaults(func=cmd_describe)
 
     args = parser.parse_args()
     args.func(args)
